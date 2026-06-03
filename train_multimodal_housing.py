@@ -22,6 +22,8 @@ from torch.utils.data import DataLoader, Dataset
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+PRICE_CATEGORY_COLUMN = "price_category"
+CATEGORY_ORDER = ["budget", "standard", "premium", "luxury"]
 
 
 @dataclass
@@ -32,6 +34,8 @@ class SplitData:
     x_test_tabular: np.ndarray
     y_train_model: np.ndarray
     y_test_model: np.ndarray
+    y_train_weights: np.ndarray
+    y_test_weights: np.ndarray
     y_train_log_raw: np.ndarray
     y_test_log_raw: np.ndarray
     target_log_mean: float
@@ -39,6 +43,7 @@ class SplitData:
     feature_columns: list[str]
     numeric_columns: list[str]
     categorical_columns: list[str]
+    price_category_thresholds: dict[str, float]
     preprocessor: ColumnTransformer
 
 
@@ -107,6 +112,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=1e-3, help="Adam LR.")
     parser.add_argument("--test-size", type=float, default=0.2, help="Test split size.")
     parser.add_argument("--random-state", type=int, default=42, help="Random seed.")
+    parser.add_argument(
+        "--luxury-quantile",
+        type=float,
+        default=0.80,
+        help="Training-price quantile above which a house is labeled luxury.",
+    )
+    parser.add_argument(
+        "--premium-weight",
+        type=float,
+        default=1.00,
+        help="Loss weight for premium houses.",
+    )
+    parser.add_argument(
+        "--luxury-weight",
+        type=float,
+        default=1.00,
+        help="Loss weight for luxury houses.",
+    )
     parser.add_argument(
         "--validate-images",
         action="store_true",
@@ -302,12 +325,66 @@ def make_price_stratification(frame: pd.DataFrame, target_column: str) -> pd.Ser
     return bins
 
 
+def build_price_category_thresholds(
+    prices: pd.Series,
+    luxury_quantile: float,
+) -> dict[str, float]:
+    if not 0.50 < luxury_quantile < 1.0:
+        raise ValueError("--luxury-quantile must be between 0.50 and 1.0.")
+
+    return {
+        "budget_max": float(prices.quantile(0.25)),
+        "standard_max": float(prices.quantile(0.50)),
+        "premium_max": float(prices.quantile(luxury_quantile)),
+    }
+
+
+def price_to_category(price: float, thresholds: dict[str, float]) -> str:
+    if price <= thresholds["budget_max"]:
+        return "budget"
+    if price <= thresholds["standard_max"]:
+        return "standard"
+    if price <= thresholds["premium_max"]:
+        return "premium"
+    return "luxury"
+
+
+def add_price_category(
+    frame: pd.DataFrame,
+    target_column: str,
+    thresholds: dict[str, float],
+) -> pd.DataFrame:
+    frame = frame.copy()
+    frame[PRICE_CATEGORY_COLUMN] = [
+        price_to_category(float(price), thresholds)
+        for price in frame[target_column].to_numpy()
+    ]
+    return frame
+
+
+def make_category_weights(
+    categories: pd.Series,
+    premium_weight: float,
+    luxury_weight: float,
+) -> np.ndarray:
+    weight_map = {
+        "budget": 1.0,
+        "standard": 1.0,
+        "premium": premium_weight,
+        "luxury": luxury_weight,
+    }
+    return categories.map(weight_map).to_numpy(dtype=np.float32)
+
+
 def build_tabular_split(
     frame: pd.DataFrame,
     target_column: str,
     image_columns: list[str],
     drop_columns: list[str],
     forced_categorical_columns: list[str],
+    luxury_quantile: float,
+    premium_weight: float,
+    luxury_weight: float,
     test_size: float,
     random_state: int,
 ) -> SplitData:
@@ -327,7 +404,19 @@ def build_tabular_split(
     train_frame = frame.iloc[train_idx].reset_index(drop=True)
     test_frame = frame.iloc[test_idx].reset_index(drop=True)
 
-    excluded_columns = {target_column, *image_columns, *drop_columns}
+    price_category_thresholds = build_price_category_thresholds(
+        train_frame[target_column],
+        luxury_quantile=luxury_quantile,
+    )
+    train_frame = add_price_category(train_frame, target_column, price_category_thresholds)
+    test_frame = add_price_category(test_frame, target_column, price_category_thresholds)
+
+    excluded_columns = {
+        target_column,
+        PRICE_CATEGORY_COLUMN,
+        *image_columns,
+        *drop_columns,
+    }
     feature_columns = [column for column in frame.columns if column not in excluded_columns]
     forced_categorical = set(forced_categorical_columns)
     numeric_columns = [
@@ -359,6 +448,16 @@ def build_tabular_split(
 
     y_train_model = (y_train_log_raw - target_log_mean) / target_log_std
     y_test_model = (y_test_log_raw - target_log_mean) / target_log_std
+    y_train_weights = make_category_weights(
+        train_frame[PRICE_CATEGORY_COLUMN],
+        premium_weight=premium_weight,
+        luxury_weight=luxury_weight,
+    )
+    y_test_weights = make_category_weights(
+        test_frame[PRICE_CATEGORY_COLUMN],
+        premium_weight=premium_weight,
+        luxury_weight=luxury_weight,
+    )
 
     return SplitData(
         train_frame=train_frame,
@@ -367,6 +466,8 @@ def build_tabular_split(
         x_test_tabular=x_test,
         y_train_model=y_train_model,
         y_test_model=y_test_model,
+        y_train_weights=y_train_weights,
+        y_test_weights=y_test_weights,
         y_train_log_raw=y_train_log_raw,
         y_test_log_raw=y_test_log_raw,
         target_log_mean=target_log_mean,
@@ -374,6 +475,7 @@ def build_tabular_split(
         feature_columns=feature_columns,
         numeric_columns=numeric_columns,
         categorical_columns=categorical_columns,
+        price_category_thresholds=price_category_thresholds,
         preprocessor=preprocessor,
     )
 
@@ -384,24 +486,30 @@ class HousingImageTabularDataset(Dataset):
         frame: pd.DataFrame,
         tabular_features: np.ndarray,
         targets: np.ndarray,
+        weights: np.ndarray,
         image_columns: list[str],
         image_size: int,
     ) -> None:
         self.frame = frame.reset_index(drop=True)
         self.tabular_features = tabular_features.astype(np.float32)
         self.targets = targets.astype(np.float32)
+        self.weights = weights.astype(np.float32)
         self.image_columns = image_columns
         self.image_size = image_size
 
     def __len__(self) -> int:
         return len(self.frame)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    def __getitem__(
+        self,
+        index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
         paths = [str(self.frame.loc[index, column]) for column in self.image_columns]
         image_stack = torch.stack([self._load_image(path) for path in paths])
         tabular = torch.from_numpy(self.tabular_features[index])
         target = torch.tensor(self.targets[index], dtype=torch.float32)
-        return image_stack, tabular, target, ";".join(paths)
+        weight = torch.tensor(self.weights[index], dtype=torch.float32)
+        return image_stack, tabular, target, weight, ";".join(paths)
 
     def _load_image(self, image_path: str) -> torch.Tensor:
         with Image.open(image_path) as image:
@@ -471,6 +579,7 @@ def make_loader(
     frame: pd.DataFrame,
     tabular_features: np.ndarray,
     targets: np.ndarray,
+    weights: np.ndarray,
     image_columns: list[str],
     image_size: int,
     batch_size: int,
@@ -480,6 +589,7 @@ def make_loader(
         frame=frame,
         tabular_features=tabular_features,
         targets=targets,
+        weights=weights,
         image_columns=image_columns,
         image_size=image_size,
     )
@@ -492,29 +602,39 @@ def run_epoch(
     criterion: nn.Module,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
-) -> float:
+) -> dict[str, float]:
     is_training = optimizer is not None
     model.train(is_training)
-    losses: list[float] = []
+    weighted_losses: list[float] = []
+    unweighted_losses: list[float] = []
+    weight_totals: list[float] = []
 
-    for image_views, tabular, targets, _ in loader:
+    for image_views, tabular, targets, weights, _ in loader:
         image_views = image_views.to(device)
         tabular = tabular.to(device)
         targets = targets.to(device)
+        weights = weights.to(device)
 
         if is_training:
             optimizer.zero_grad()
 
         predictions = model(image_views, tabular)
-        loss = criterion(predictions, targets)
+        per_sample_loss = criterion(predictions, targets)
+        weighted_loss = (per_sample_loss * weights).sum() / weights.sum()
+        unweighted_loss = per_sample_loss.mean()
 
         if is_training:
-            loss.backward()
+            weighted_loss.backward()
             optimizer.step()
 
-        losses.append(loss.item() * len(image_views))
+        weighted_losses.append(weighted_loss.item() * weights.sum().item())
+        unweighted_losses.append(unweighted_loss.item() * len(image_views))
+        weight_totals.append(weights.sum().item())
 
-    return float(np.sum(losses) / len(loader.dataset))
+    return {
+        "weighted_mse": float(np.sum(weighted_losses) / np.sum(weight_totals)),
+        "unweighted_mse": float(np.sum(unweighted_losses) / len(loader.dataset)),
+    }
 
 
 def train_model(
@@ -526,7 +646,7 @@ def train_model(
     learning_rate: float,
     device: torch.device,
 ) -> list[dict[str, float]]:
-    criterion = nn.MSELoss()
+    criterion = nn.MSELoss(reduction="none")
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-5)
     history: list[dict[str, float]] = []
     best_loss = float("inf")
@@ -534,13 +654,14 @@ def train_model(
     epochs_without_improvement = 0
 
     for epoch in range(1, epochs + 1):
-        train_loss = run_epoch(model, train_loader, criterion, device, optimizer)
+        train_stats = run_epoch(model, train_loader, criterion, device, optimizer)
         with torch.no_grad():
-            test_loss = run_epoch(model, test_loader, criterion, device)
+            test_stats = run_epoch(model, test_loader, criterion, device)
 
-        improved = test_loss < best_loss - 1e-5
+        selection_loss = test_stats["weighted_mse"]
+        improved = selection_loss < best_loss - 1e-5
         if improved:
-            best_loss = test_loss
+            best_loss = selection_loss
             epochs_without_improvement = 0
             best_state = {
                 key: value.detach().cpu().clone()
@@ -552,15 +673,28 @@ def train_model(
         history.append(
             {
                 "epoch": epoch,
-                "train_standardized_log_mse": train_loss,
-                "test_standardized_log_mse": test_loss,
-                "best_epoch_so_far": int(np.argmin([row["test_standardized_log_mse"] for row in history] + [test_loss]) + 1),
+                "train_weighted_standardized_log_mse": train_stats["weighted_mse"],
+                "train_unweighted_standardized_log_mse": train_stats["unweighted_mse"],
+                "test_weighted_standardized_log_mse": test_stats["weighted_mse"],
+                "test_unweighted_standardized_log_mse": test_stats["unweighted_mse"],
+                "best_epoch_so_far": int(
+                    np.argmin(
+                        [
+                            row["test_weighted_standardized_log_mse"]
+                            for row in history
+                        ]
+                        + [test_stats["weighted_mse"]]
+                    )
+                    + 1
+                ),
             }
         )
 
         print(
-            f"Epoch {epoch:02d}/{epochs} | train MSE: {train_loss:.4f} | "
-            f"test MSE: {test_loss:.4f}"
+            f"Epoch {epoch:02d}/{epochs} | "
+            f"train weighted MSE: {train_stats['weighted_mse']:.4f} | "
+            f"test weighted MSE: {test_stats['weighted_mse']:.4f} | "
+            f"test unweighted MSE: {test_stats['unweighted_mse']:.4f}"
         )
 
         if epochs_without_improvement >= patience:
@@ -586,7 +720,7 @@ def predict(
     targets: list[np.ndarray] = []
     paths: list[str] = []
 
-    for image_views, tabular, targets_scaled, image_paths in loader:
+    for image_views, tabular, targets_scaled, _, image_paths in loader:
         image_views = image_views.to(device)
         tabular = tabular.to(device)
         predictions_scaled = model(image_views, tabular).detach().cpu().numpy()
@@ -604,7 +738,15 @@ def predict(
 def regression_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict[str, float]:
     mae = mean_absolute_error(actual, predicted)
     rmse = float(np.sqrt(mean_squared_error(actual, predicted)))
-    return {"mae": float(mae), "rmse": rmse}
+    absolute_errors = np.abs(actual - predicted)
+    percentage_errors = absolute_errors / np.maximum(actual, 1.0) * 100.0
+    return {
+        "mae": float(mae),
+        "rmse": rmse,
+        "median_absolute_error": float(np.median(absolute_errors)),
+        "max_absolute_error": float(np.max(absolute_errors)),
+        "mean_absolute_percentage_error": float(np.mean(percentage_errors)),
+    }
 
 
 def train_tabular_baseline(split: SplitData, output_dir: Path) -> dict[str, float]:
@@ -614,7 +756,11 @@ def train_tabular_baseline(split: SplitData, output_dir: Path) -> dict[str, floa
         n_jobs=-1,
         min_samples_leaf=2,
     )
-    baseline.fit(split.x_train_tabular, split.y_train_log_raw)
+    baseline.fit(
+        split.x_train_tabular,
+        split.y_train_log_raw,
+        sample_weight=split.y_train_weights,
+    )
     predictions = np.expm1(baseline.predict(split.x_test_tabular))
     actual = np.expm1(split.y_test_log_raw)
     joblib.dump(baseline, output_dir / "tabular_baseline_random_forest.joblib")
@@ -623,8 +769,8 @@ def train_tabular_baseline(split: SplitData, output_dir: Path) -> dict[str, floa
 
 def save_history_plot(history: list[dict[str, float]], output_dir: Path) -> None:
     epochs = [row["epoch"] for row in history]
-    train_loss = [row["train_standardized_log_mse"] for row in history]
-    test_loss = [row["test_standardized_log_mse"] for row in history]
+    train_loss = [row["train_weighted_standardized_log_mse"] for row in history]
+    test_loss = [row["test_weighted_standardized_log_mse"] for row in history]
 
     plt.figure(figsize=(7, 4))
     plt.plot(epochs, train_loss, label="Train standardized log-MSE")
@@ -650,6 +796,57 @@ def save_prediction_plot(actual: np.ndarray, predicted: np.ndarray, output_dir: 
     plt.title("Actual vs predicted prices")
     plt.tight_layout()
     plt.savefig(output_dir / "actual_vs_predicted.png", dpi=160)
+    plt.close()
+
+
+def build_category_metrics(predictions: pd.DataFrame) -> pd.DataFrame:
+    rows: list[dict[str, float | int | str]] = []
+    for category in CATEGORY_ORDER:
+        subset = predictions[predictions["actual_price_category"] == category]
+        if subset.empty:
+            rows.append(
+                {
+                    "actual_price_category": category,
+                    "count": 0,
+                    "actual_price_min": np.nan,
+                    "actual_price_max": np.nan,
+                    "actual_price_mean": np.nan,
+                    "predicted_price_mean": np.nan,
+                    "mae": np.nan,
+                    "rmse": np.nan,
+                    "median_absolute_error": np.nan,
+                    "max_absolute_error": np.nan,
+                    "mean_absolute_percentage_error": np.nan,
+                }
+            )
+            continue
+
+        actual = subset["actual_price"].to_numpy(dtype=float)
+        predicted = subset["predicted_price"].to_numpy(dtype=float)
+        metrics = regression_metrics(actual, predicted)
+        rows.append(
+            {
+                "actual_price_category": category,
+                "count": int(len(subset)),
+                "actual_price_min": float(actual.min()),
+                "actual_price_max": float(actual.max()),
+                "actual_price_mean": float(actual.mean()),
+                "predicted_price_mean": float(predicted.mean()),
+                **metrics,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def save_category_error_plot(category_metrics: pd.DataFrame, output_dir: Path) -> None:
+    plot_frame = category_metrics.dropna(subset=["mae"])
+    plt.figure(figsize=(7, 4))
+    plt.bar(plot_frame["actual_price_category"], plot_frame["mae"])
+    plt.xlabel("Actual price category")
+    plt.ylabel("MAE")
+    plt.title("Prediction error by house category")
+    plt.tight_layout()
+    plt.savefig(output_dir / "category_mae.png", dpi=160)
     plt.close()
 
 
@@ -714,6 +911,9 @@ def main() -> None:
         image_columns=image_columns,
         drop_columns=drop_columns,
         forced_categorical_columns=forced_categorical_columns,
+        luxury_quantile=args.luxury_quantile,
+        premium_weight=args.premium_weight,
+        luxury_weight=args.luxury_weight,
         test_size=args.test_size,
         random_state=args.random_state,
     )
@@ -722,6 +922,7 @@ def main() -> None:
         split.train_frame,
         split.x_train_tabular,
         split.y_train_model,
+        split.y_train_weights,
         image_columns,
         args.image_size,
         args.batch_size,
@@ -731,6 +932,7 @@ def main() -> None:
         split.test_frame,
         split.x_test_tabular,
         split.y_test_model,
+        split.y_test_weights,
         image_columns,
         args.image_size,
         args.batch_size,
@@ -750,6 +952,14 @@ def main() -> None:
         "image_columns": image_columns,
         "drop_columns": drop_columns,
         "forced_categorical_columns": forced_categorical_columns,
+        "price_category_thresholds": split.price_category_thresholds,
+        "price_category_weights": {
+            "budget": 1.0,
+            "standard": 1.0,
+            "premium": args.premium_weight,
+            "luxury": args.luxury_weight,
+        },
+        "luxury_quantile": args.luxury_quantile,
         "feature_columns": split.feature_columns,
         "numeric_columns": split.numeric_columns,
         "categorical_columns": split.categorical_columns,
@@ -774,6 +984,13 @@ def main() -> None:
     )
     print(f"Image views per listing: {len(image_columns)}")
     print(f"Tabular features after encoding: {split.x_train_tabular.shape[1]}")
+    print(
+        "Price categories: "
+        f"budget <= {split.price_category_thresholds['budget_max']:.0f}, "
+        f"standard <= {split.price_category_thresholds['standard_max']:.0f}, "
+        f"premium <= {split.price_category_thresholds['premium_max']:.0f}, "
+        "luxury above that"
+    )
     print(f"Device: {device}")
 
     history = train_model(
@@ -802,13 +1019,29 @@ def main() -> None:
     predictions["absolute_error"] = np.abs(
         predictions["actual_price"] - predictions["predicted_price"]
     )
+    predictions["absolute_percentage_error"] = (
+        predictions["absolute_error"] / np.maximum(predictions["actual_price"], 1.0) * 100.0
+    )
+    predictions["actual_price_category"] = predictions[PRICE_CATEGORY_COLUMN]
+    predictions["predicted_price_category"] = [
+        price_to_category(float(price), split.price_category_thresholds)
+        for price in predictions["predicted_price"].to_numpy()
+    ]
     predictions["image_paths_used"] = image_paths
     predictions.to_csv(output_dir / "test_predictions.csv", index=False)
+    predictions[predictions["actual_price_category"] == "luxury"].to_csv(
+        output_dir / "luxury_predictions.csv",
+        index=False,
+    )
+
+    category_metrics = build_category_metrics(predictions)
+    category_metrics.to_csv(output_dir / "category_metrics.csv", index=False)
 
     history_frame = pd.DataFrame(history)
     history_frame.to_csv(output_dir / "training_history.csv", index=False)
     save_history_plot(history, output_dir)
     save_prediction_plot(actual_price, predicted_price, output_dir)
+    save_category_error_plot(category_metrics, output_dir)
 
     torch.save(
         {
@@ -819,6 +1052,13 @@ def main() -> None:
             "target_column": args.target_column,
             "target_log_mean": split.target_log_mean,
             "target_log_std": split.target_log_std,
+            "price_category_thresholds": split.price_category_thresholds,
+            "price_category_weights": {
+                "budget": 1.0,
+                "standard": 1.0,
+                "premium": args.premium_weight,
+                "luxury": args.luxury_weight,
+            },
         },
         output_dir / "multimodal_housing_model.pt",
     )
@@ -831,9 +1071,31 @@ def main() -> None:
             "test_rows": int(len(split.test_frame)),
             "target_column": args.target_column,
             "image_columns": image_columns,
+            "price_category_thresholds": split.price_category_thresholds,
+            "price_category_weights": {
+                "budget": 1.0,
+                "standard": 1.0,
+                "premium": args.premium_weight,
+                "luxury": args.luxury_weight,
+            },
+            "train_category_counts": {
+                str(category): int(count)
+                for category, count in split.train_frame[PRICE_CATEGORY_COLUMN]
+                .value_counts()
+                .sort_index()
+                .items()
+            },
+            "test_category_counts": {
+                str(category): int(count)
+                for category, count in split.test_frame[PRICE_CATEGORY_COLUMN]
+                .value_counts()
+                .sort_index()
+                .items()
+            },
             "demo_auto_pair_used": demo_mode,
         },
         "multimodal_cnn_tabular": multimodal_metrics,
+        "category_metrics": category_metrics.to_dict(orient="records"),
         "tabular_random_forest_baseline": baseline_metrics,
     }
     write_json(output_dir / "metrics.json", metrics_payload)
@@ -846,6 +1108,20 @@ def main() -> None:
     print(
         f"Tabular baseline MAE: {baseline_metrics['mae']:.2f} | "
         f"RMSE: {baseline_metrics['rmse']:.2f}"
+    )
+    print("\nCategory error summary:")
+    print(
+        category_metrics[
+            [
+                "actual_price_category",
+                "count",
+                "actual_price_min",
+                "actual_price_max",
+                "mae",
+                "rmse",
+                "mean_absolute_percentage_error",
+            ]
+        ].to_string(index=False)
     )
     print(f"\nSaved outputs to: {output_dir.resolve()}")
 

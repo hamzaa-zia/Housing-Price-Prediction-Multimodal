@@ -16,6 +16,7 @@ The goal is to build a real multimodal machine learning workflow:
 - fuse image features and tabular features
 - predict housing price as a regression problem
 - compare the multimodal model against a tabular-only baseline
+- separate results by house price category, including luxury houses
 
 ---
 
@@ -29,6 +30,15 @@ The prepared benchmark contains:
 - tabular columns: `bedrooms`, `bathrooms`, `area`, `zipcode`, and `price`
 
 The script drops `house_id` because it is only an identifier, not a real prediction feature. `zipcode` is treated as categorical location data and one-hot encoded.
+
+House categories are created from the training price distribution:
+
+- budget: lowest-price houses
+- standard: middle-price houses
+- premium: higher-price houses
+- luxury: top-price houses
+
+For the final split, luxury houses are prices above `814,959`.
 
 ---
 
@@ -80,7 +90,9 @@ The model does not simply attach images to the table. It learns useful visual pa
 11. Image and tabular features are concatenated.
 12. The regression head predicts standardized `log1p(price)`.
 13. Predictions are converted back to the original price scale.
-14. MAE and RMSE are calculated for both the multimodal model and the tabular baseline.
+14. Houses are labeled as budget, standard, premium, or luxury using training-set price thresholds.
+15. MAE, RMSE, and percentage error are calculated overall and by category.
+16. Luxury-house predictions are saved separately for inspection.
 
 ---
 
@@ -101,16 +113,22 @@ python prepare_houses_dataset.py
 Train the refined multimodal model:
 
 ```bash
-python train_multimodal_housing.py --epochs 16 --patience 6 --batch-size 16 --image-size 64 --output-dir outputs/houses_benchmark_refined
+python train_multimodal_housing.py --epochs 18 --patience 6 --batch-size 16 --image-size 64 --output-dir outputs/houses_benchmark_category_final
 ```
 
-For a stricter final run, increase `--epochs` and `--image-size` if GPU or enough CPU time is available.
+To experiment with stronger luxury-house weighting:
+
+```bash
+python train_multimodal_housing.py --epochs 18 --patience 6 --batch-size 16 --image-size 64 --premium-weight 1.35 --luxury-weight 2.0 --output-dir outputs/houses_benchmark_category_weighted
+```
+
+The weighted run reduced some luxury-house extreme errors slightly, but the selected final run keeps equal weights because it had the lowest average MAE.
 
 ---
 
 ## Current Results
 
-The refined real run used 535 houses, 428 training rows, and 107 test rows.
+The final category-aware run used 535 houses, 428 training rows, and 107 test rows.
 
 | Model | MAE | RMSE |
 |---|---:|---:|
@@ -119,19 +137,31 @@ The refined real run used 535 houses, 428 training rows, and 107 test rows.
 
 The multimodal model performed better than the tabular-only baseline in this run, showing that the image branch added useful information beyond structured features alone.
 
+Category-level multimodal errors:
+
+| House Category | Test Houses | Price Range | MAE | RMSE | Mean % Error |
+|---|---:|---:|---:|---:|---:|
+| Budget | 25 | 69,800 - 235,000 | 69,745.97 | 118,665.08 | 54.44% |
+| Standard | 28 | 265,000 - 525,000 | 110,606.44 | 139,330.43 | 28.23% |
+| Premium | 32 | 530,000 - 799,000 | 106,856.97 | 142,641.38 | 16.69% |
+| Luxury | 22 | 825,000 - 2,395,000 | 314,952.97 | 485,171.89 | 22.00% |
+
 ---
 
 ## Outputs
 
-The refined run writes to `outputs/houses_benchmark_refined/`:
+The final run writes to `outputs/houses_benchmark_category_final/`:
 
 - `metrics.json`: MAE and RMSE for both models
 - `run_config.json`: exact training configuration and feature columns
 - `data_validation.json`: dataset checks for missing values, duplicate rows, targets, and image paths
-- `test_predictions.csv`: actual price, predicted price, error, and image paths
+- `test_predictions.csv`: actual price, predicted price, category, percentage error, and image paths
+- `category_metrics.csv`: MAE, RMSE, and percentage error for each house category
+- `luxury_predictions.csv`: only luxury-house test predictions
 - `training_history.csv`: train/test loss per epoch
 - `training_loss.png`: model training curve
 - `actual_vs_predicted.png`: regression quality plot
+- `category_mae.png`: category-level error chart
 - `multimodal_housing_model.pt`: trained PyTorch model
 - `tabular_preprocessor.joblib`: fitted preprocessing pipeline
 - `tabular_baseline_random_forest.joblib`: fitted tabular baseline
